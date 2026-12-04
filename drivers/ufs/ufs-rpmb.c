@@ -255,16 +255,61 @@ static int ufs_rpmb_read_region_sizes(struct ufs_hba *hba, u16 spec_ver,
 	return 0;
 }
 
+/* the most UTF-8 bytes the kernel makes of a string descriptor, plus a NUL */
+#define UFS_RPMB_MODEL_SIZE	((QUERY_DESC_MAX_SIZE / 2) * 3 + 1)
+
+/*
+ * The product name as the kernel's ufshcd_read_string_desc(SD_ASCII_STD) makes
+ * it, which ufshcd_create_device_id() puts in the RPMB device ID: the UTF-16BE
+ * string converted to UTF-8 by utf16s_to_utf8s(), which ends at the first NUL
+ * code unit, then every byte which is not printable ASCII turned into a space
+ * by ufshcd_remove_non_printable(). A product name padded with NULs, as the
+ * 15 characters of a 16 character field, ends at the padding, and a character
+ * beyond ASCII is as many spaces as its UTF-8 bytes. The identifier is an ABI
+ * with the secure world, which derives the RPMB key from it: one character
+ * apart, OP-TEE under Linux does not find the device it used under U-Boot.
+ */
 static void ufs_rpmb_string_to_ascii(const u8 *raw, char *out, size_t outsz)
 {
 	int nchars = ((int)raw[QUERY_DESC_LENGTH_OFFSET] - QUERY_DESC_HDR_SIZE);
+	const u8 *uc = raw + QUERY_DESC_HDR_SIZE;
 	int i, n = 0;
 
 	nchars = nchars > 0 ? nchars / 2 : 0;
-	for (i = 0; i < nchars && n < (int)outsz - 1; i++) {
-		u16 c = get_unaligned_be16(raw + QUERY_DESC_HDR_SIZE + i * 2);
+	for (i = 0; i < nchars; i++) {
+		u16 c = get_unaligned_be16(uc + i * 2);
+		int bytes;
 
-		out[n++] = (c >= 0x20 && c <= 0x7e) ? (char)c : ' ';
+		if (!c)
+			break;
+		if (c < 0x80) {
+			if (n >= (int)outsz - 1)
+				break;
+			out[n++] = (c >= 0x20 && c <= 0x7e) ? (char)c : ' ';
+			continue;
+		}
+		if ((c & 0xf800) == 0xd800) {
+			u16 low;
+
+			/* a low surrogate on its own is dropped */
+			if (c & 0x0400)
+				continue;
+			/* a high surrogate ending the string ends it */
+			if (i + 1 >= nchars)
+				break;
+			low = get_unaligned_be16(uc + (i + 1) * 2);
+			/* a high surrogate without its low one is dropped */
+			if ((low & 0xfc00) != 0xdc00)
+				continue;
+			i++;
+			bytes = 4;
+		} else {
+			bytes = c < 0x800 ? 2 : 3;
+		}
+		if (n + bytes > (int)outsz - 1)
+			break;
+		while (bytes--)
+			out[n++] = ' ';
 	}
 	out[n] = '\0';
 }
@@ -275,8 +320,8 @@ static int ufs_rpmb_build_cid(struct ufs_hba *hba, const u8 *dev_desc,
 	char serial_hex[QUERY_DESC_MAX_SIZE * 2 + 1];
 	u16 manf_id, spec_ver, dev_ver, manf_date;
 	u8 serial[QUERY_DESC_MAX_SIZE] = { };
-	char idstr[QUERY_DESC_MAX_SIZE * 3];
-	char model[MAX_MODEL_LEN * 8];
+	char idstr[UFS_RPMB_MODEL_SIZE + QUERY_DESC_MAX_SIZE * 2 + 64];
+	char model[UFS_RPMB_MODEL_SIZE];
 	u8 raw[QUERY_DESC_MAX_SIZE];
 	u8 blen;
 	int ret;
